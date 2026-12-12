@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Cross-attended single-branch CL-MoE LoRA
-- text tokens are used as query
-- image tokens are used as key/value
-- attended features are used as the input to one unified MoE LoRA branch
+Shared-specific MoE LoRA with ID-key routing and Anchor Guard.
+Specific gates are normalized over the full pool before Top-K masking.
 """
 
 import math
@@ -373,7 +371,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
     _EXPERT_ANCHOR_BANK: Dict[str, Dict[int, Dict[str, object]]] = {}
     _TASK_EXPERT_USAGE: Dict[str, Dict[str, torch.Tensor]] = {}
     _MODULE_REGISTRY = weakref.WeakValueDictionary()
-    _USE_STORED_ROUTER_IN_EVAL: bool = True
+    _USE_STORED_ROUTER_IN_EVAL: bool = False
     _MOE_EVAL_SCALE: float = 1.0
     _BYPASS_CROSS_MODAL: bool = False
     _EVAL_ID_SIM_ROUTER: bool = False
@@ -860,12 +858,9 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         module_bank[int(expert_idx)] = snapshot
 
     def _anchor_scale(self, lam: torch.Tensor):
-        scale = torch.exp(-self.anchor_beta * lam)
-        if self.anchor_min_scale > 0:
-            scale = scale.clamp_min(self.anchor_min_scale)
-        return scale
+        return torch.exp(-self.anchor_beta * lam)
 
-    def _compute_anchor_penalty(self, expert_indices, lambdas, alpha):
+    def _compute_anchor_penalty(self, expert_indices, lambdas, alpha, normalizer=None):
         if alpha <= 0:
             return None
         key = self._adapter_key(self.active_adapter)
@@ -881,14 +876,14 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             b_cur = self.lora_B[key].experts[int(idx)].weight
             a_ref = anchor["a"].to(device=a_cur.device, dtype=a_cur.dtype)
             b_ref = anchor["b"].to(device=b_cur.device, dtype=b_cur.dtype)
-            dist = (a_cur - a_ref).pow(2).mean() + (b_cur - b_ref).pow(2).mean()
+            dist = (a_cur - a_ref).pow(2).sum() + (b_cur - b_ref).pow(2).sum()
             scale = self._anchor_scale(lam.to(device=dist.device, dtype=dist.dtype))
             item = alpha * scale * dist
             total = item if total is None else total + item
             count += 1
         if total is None or count == 0:
             return None
-        return total / float(count)
+        return total / float(count if normalizer is None else normalizer)
 
     def _record_task_usage(self, shared_lambda: torch.Tensor, specific_lambda: torch.Tensor):
         if not self.training:
@@ -1164,8 +1159,8 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         if len(hist) > 0:
             hist_bank = torch.stack(hist, dim=0)
             sims = torch.matmul(z_id, hist_bank.transpose(0, 1))
-            smax = sims.max(dim=-1).values
-            sep = F.relu(smax - self.id_sep_margin).pow(2).mean()
+            # Eq. (10): mean hinge penalty over all historical task centers.
+            sep = F.relu(sims).mean()
         else:
             sep = z_id.new_zeros(())
 
@@ -1214,13 +1209,6 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         shared_weight = self.lora_router[shared_key].weight.to(dtype=shared_in_dtype)
         shared_logits = F.linear(x_batch.to(dtype=shared_in_dtype), shared_weight)
         shared_logits = torch.nan_to_num(shared_logits.float(), nan=0.0, posinf=30.0, neginf=-30.0).clamp(-30.0, 30.0)
-        if z_batch is not None and (not self.training) and self.__class__._EVAL_AUTO_TASK_ROUTER:
-            self.__class__._select_eval_task_from_id(z_batch)
-
-        saved_router = None
-        if (not self.training) and self.__class__._USE_STORED_ROUTER_IN_EVAL:
-            saved_router = self._get_task_saved_specific_router()
-
         shared_router = torch.softmax(shared_logits, dim=-1)
 
         specific_in_dtype = torch.float32 if compute_fp32 else self.lora_specific_router[specific_key].weight.dtype
@@ -1287,45 +1275,26 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             sim = torch.matmul(z_norm.to(dtype=key_dtype), pool_keys.transpose(0, 1))
             sim = torch.nan_to_num(sim.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
             topk = min(self.specific_expert_k, self.specific_expert_pool_size)
-            topk_vals, topk_idx = torch.topk(sim, k=topk, dim=-1)
-            topk_prob = torch.softmax(topk_vals.float(), dim=-1)
+            affinity_prior = torch.softmax(sim, dim=-1)
+            _, topk_idx = torch.topk(sim, k=topk, dim=-1)
         else:
             # Bypass mode: use all specific experts with equal probability
             topk = self.specific_expert_pool_size
 
-        # ---- Resolve saved router (if any) ----
+        # The same input-to-key routing is used for training and inference.
         num_pool = self.specific_expert_pool_size
         batch_dim = specific_logits.shape[0]
-        if saved_router is not None:
-            saved_idx = saved_router.get("indices", None)
-            saved_prob = saved_router.get("probs", None)
-            if isinstance(saved_idx, torch.Tensor) and saved_idx.numel() > 0:
-                saved_idx = saved_idx.to(device=specific_logits.device, dtype=torch.long)
-                saved_prob_tensor = None
-                if isinstance(saved_prob, torch.Tensor) and saved_prob.numel() == saved_idx.numel():
-                    saved_prob_tensor = saved_prob.to(device=specific_logits.device, dtype=torch.float32)
-                    saved_prob_tensor = saved_prob_tensor / saved_prob_tensor.sum().clamp_min(1e-8)
-                topk_idx = saved_idx.unsqueeze(0).expand(batch_dim, -1)
-                if saved_prob_tensor is not None:
-                    topk_prob = saved_prob_tensor.unsqueeze(0).expand(batch_dim, -1)
-                else:
-                    topk_prob = torch.full(
-                        (batch_dim, saved_idx.numel()),
-                        1.0 / float(saved_idx.numel()),
-                        dtype=torch.float32,
-                        device=specific_logits.device,
-                    )
 
         if z_batch is not None:
-            # ---- Normal path: top-k sparse routing via scatter + masked_fill ----
+            # Normalize over the full pool, then retain Top-K weights unchanged.
             selected_mask = torch.zeros_like(sim, dtype=torch.bool)
             selected_mask.scatter_(1, topk_idx, True)
-            selected_prior = torch.zeros_like(sim, dtype=torch.float32)
-            selected_prior.scatter_(1, topk_idx, topk_prob)
-            min_value = -1.0e4
-            masked_specific_logits = specific_logits.masked_fill(~selected_mask.unsqueeze(1), min_value)
-            masked_specific_logits = masked_specific_logits + torch.log(selected_prior.clamp_min(1e-8)).unsqueeze(1)
-            specific_router = torch.softmax(masked_specific_logits, dim=-1)
+            full_specific_router = torch.softmax(
+                specific_logits + affinity_prior.unsqueeze(1), dim=-1
+            )
+            specific_router = full_specific_router * selected_mask.unsqueeze(1).to(
+                dtype=full_specific_router.dtype
+            )
             self._last_route_stats = {
                 "shared_lambda": None,  # filled below
                 "specific_lambda": None,
@@ -1508,6 +1477,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             [int(idx) for idx in shared_indices.detach().cpu().tolist()],
             [lam for lam in shared_lams],
             self.shared_anchor_alpha,
+            normalizer=shared_anchor_topk,
         )
         if shared_loss is None:
             self.__class__._LAST_SHARED_ANCHOR_STATUS = (
