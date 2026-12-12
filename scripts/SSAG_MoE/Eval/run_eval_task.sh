@@ -65,7 +65,7 @@ for ((ARGI = 0; ARGI < ${#EXTRA_ARGS[@]}; ARGI++)); do
   esac
 done
 echo "[eval_ssag_moe] group_weight=shared_all:${EVAL_SHARED_GROUP_WEIGHT},specific_task_topk:${EVAL_SPECIFIC_GROUP_WEIGHT}"
-echo "[eval_ssag_moe] routing=id_infer_then_stored_specific_experts_no_explicit_task_label"
+echo "[eval_ssag_moe] routing=input_id_to_expert_keys_no_explicit_task_label"
 
 for IDX in $(seq 0 $((CHUNKS - 1))); do
   CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} "$CLMOE_PYTHON_BIN" -m llava.eval.SSAG_MoE.model_vqa_ssag_moe \
@@ -80,10 +80,10 @@ for IDX in $(seq 0 $((CHUNKS - 1))); do
     --conv-mode vicuna_v1 \
     --id_bank_path "$ID_BANK_PATH" \
     --no-require-task \
-    --auto-task-router \
-    --use-stored-task-router \
+    --no-auto-task-router \
+    --no-use-stored-task-router \
     --use-id-sim-router \
-    --strict-task-router \
+    --no-strict-task-router \
     --eval-shared-group-weight "$EVAL_SHARED_GROUP_WEIGHT" \
     --eval-specific-group-weight "$EVAL_SPECIFIC_GROUP_WEIGHT" \
     "$@" &
