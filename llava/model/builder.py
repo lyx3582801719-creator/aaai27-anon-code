@@ -115,8 +115,8 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             elif model_base and os.path.exists(os.path.join(model_base, 'non_lora_trainables.bin')):
                 non_lora_trainables = torch.load(os.path.join(model_base, 'non_lora_trainables.bin'), map_location='cpu')
             elif os.path.isdir(model_path):
-                # Local PEFT checkpoint without non_lora_trainables.bin â€?                # all trainable weights reside in the adapter. Skip safely.
-                print('  (non_lora_trainables.bin not found â€?assuming all trainable weights are in the adapter)')
+                # Local checkpoint may store all trainable weights in the adapter.
+                print('  (non_lora_trainables.bin not found; assuming trainable weights are in the adapter)')
                 non_lora_trainables = {}
             else:
                 # this is probably from HF Hub
