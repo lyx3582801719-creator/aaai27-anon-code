@@ -42,7 +42,8 @@ def eval_single(annotation_file, result_file):
             right += 1
 
     print('Samples: {}\nAccuracy: {:.2f}%\n'.format(total, 100. * right / total))
-    # 将结果写入文�?    if args.output_dir is not None:
+    # Write the accuracy report when an output path is provided.
+    if args.output_dir is not None:
         output_file = args.output_dir
         with open(output_file, 'w') as f:
             f.write('Samples: {}\nAccuracy: {:.2f}%\n'.format(total, 100. * right / total))
