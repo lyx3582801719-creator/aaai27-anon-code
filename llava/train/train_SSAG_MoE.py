@@ -36,7 +36,8 @@ from llava.mm_utils import tokenizer_image_token
 
 sys.path.append('~/CLMoE/')
 
-from CLMoE.peft import PeftModel, TaskType, get_peft_model, CLMoEMOELoraConfig, WEIGHTS_NAME, set_peft_model_state_dict
+from CLMoE.peft import PeftModel, TaskType, get_peft_model, WEIGHTS_NAME, set_peft_model_state_dict
+from CLMoE.peft.tuners.ssag_moe_lora import CLMoEMOELoraConfig, CLMoEMOELoraLinear
 
 from PIL import Image, ImageFile
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -1102,8 +1103,6 @@ def train():
                     **data_module)
 
     if training_args.lora_enable:
-        from CLMoE.peft.tuners.clitmoelora import CLMoEMOELoraLinear
-
         CLMoEMOELoraLinear.configure_task_context(
             task_name=model_args.task if model_args.task else None,
             bank_path=model_args.id_bank_path,
@@ -1120,8 +1119,6 @@ def train():
     trainer.save_state()
 
     if training_args.lora_enable:
-        from CLMoE.peft.tuners.clitmoelora import CLMoEMOELoraLinear
-
         if training_args.local_rank in [0, -1]:
             CLMoEMOELoraLinear.save_current_task_prototype()
 
