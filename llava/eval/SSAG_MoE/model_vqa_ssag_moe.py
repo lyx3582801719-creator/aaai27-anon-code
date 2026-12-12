@@ -19,10 +19,7 @@ from llava.mm_utils import KeywordsStoppingCriteria, get_model_name_from_path, t
 from llava.model.builder import load_pretrained_model
 from llava.utils import disable_torch_init
 
-try:
-    from CLMoE.peft.tuners.clitmoelora import CLMoEMOELoraLinear
-except Exception:
-    CLMoEMOELoraLinear = None
+from CLMoE.peft.tuners.ssag_moe_lora import CLMoEMOELoraLinear
 
 
 def split_list(lst, n):
@@ -62,8 +59,11 @@ def eval_model(args):
         print(f"[CLMoE] disable_clmoe_adapter=True, disabled modules: {disabled}")
 
     if CLMoEMOELoraLinear is not None:
-        if args.require_task and not args.task:
-            raise ValueError("CLMoE eval requires --task to use task-specific router mapping.")
+        if args.require_task or args.auto_task_router or args.use_stored_task_router:
+            raise ValueError(
+                "Paper-aligned inference routes each input directly to expert keys. "
+                "Use --no-require-task --no-auto-task-router --no-use-stored-task-router."
+            )
         CLMoEMOELoraLinear.configure_task_context(
             task_name=args.task if args.task else None,
             bank_path=args.id_bank_path,
@@ -72,9 +72,9 @@ def eval_model(args):
             sep_weight=args.id_sep_weight,
             ema_beta=args.id_ema_beta,
         )
-        CLMoEMOELoraLinear._USE_STORED_ROUTER_IN_EVAL = bool(args.use_stored_task_router)
+        CLMoEMOELoraLinear._USE_STORED_ROUTER_IN_EVAL = False
         CLMoEMOELoraLinear._EVAL_ID_SIM_ROUTER = bool(args.use_id_sim_router)
-        CLMoEMOELoraLinear._EVAL_AUTO_TASK_ROUTER = bool(args.auto_task_router)
+        CLMoEMOELoraLinear._EVAL_AUTO_TASK_ROUTER = False
         CLMoEMOELoraLinear._EVAL_SELECTED_TASK_NAME = None
         CLMoEMOELoraLinear._EVAL_SHARED_GROUP_WEIGHT = float(args.eval_shared_group_weight)
         CLMoEMOELoraLinear._EVAL_SPECIFIC_GROUP_WEIGHT = float(args.eval_specific_group_weight)
@@ -83,17 +83,10 @@ def eval_model(args):
             f"auto_task_router={CLMoEMOELoraLinear._EVAL_AUTO_TASK_ROUTER}, "
             f"id_sim_router={CLMoEMOELoraLinear._EVAL_ID_SIM_ROUTER}, "
             f"use_stored_task_router={CLMoEMOELoraLinear._USE_STORED_ROUTER_IN_EVAL}, "
-            "shared=all, "
+            "routing=input_id_to_expert_keys, full_pool_softmax_then_topk_without_renormalization, shared=all, "
             f"group=({CLMoEMOELoraLinear._EVAL_SHARED_GROUP_WEIGHT}, "
             f"{CLMoEMOELoraLinear._EVAL_SPECIFIC_GROUP_WEIGHT})"
         )
-        if args.strict_task_router and args.task:
-            task_bank = CLMoEMOELoraLinear._TASK_SPECIFIC_ROUTER_BANK.get(args.task, {})
-            if not isinstance(task_bank, dict) or len(task_bank) == 0:
-                router_path = getattr(CLMoEMOELoraLinear, "_TASK_ROUTER_BANK_PATH", None)
-                raise ValueError(
-                    f"No saved specific-router mapping for task '{args.task}'. Expected: {router_path}"
-                )
 
     with open(os.path.expanduser(args.question_file), "r") as f:
         questions = json.load(f)
@@ -242,11 +235,11 @@ if __name__ == "__main__":
     parser.add_argument("--disable-clmoe-adapter", dest="disable_clmoe_adapter", action="store_true")
 
     parser.set_defaults(
-        require_task=True,
+        require_task=False,
         strict_task_router=False,
         use_id_sim_router=True,
-        auto_task_router=True,
-        use_stored_task_router=True,
+        auto_task_router=False,
+        use_stored_task_router=False,
         use_stop_criteria=False,
     )
     args = parser.parse_args()
