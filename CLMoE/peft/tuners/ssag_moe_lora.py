@@ -351,6 +351,11 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
     _LAST_AUX_LOSS: Optional[torch.Tensor] = None
     _AUX_COMPONENT_SUMS: Dict[str, float] = {}
     _AUX_COMPONENT_COUNTS: Dict[str, int] = {}
+    _AUX_COMPONENT_TENSORS: Dict[str, torch.Tensor] = {}
+    _AUX_LOSS_SOURCES: set = set()
+    _USAGE_RECORDED: set = set()
+    _ID_CENTER_FOR_LOSS: Optional[torch.Tensor] = None
+    _DEFER_AUX_LOSS_CONSUMPTION: bool = False
     _LAST_AUX_COMPONENTS: str = "none"
     _LAST_AUX_ACCUMULATE_STATUS: str = "not_attempted"
     _LAST_AUX_ACCUMULATE_COUNT: int = 0
@@ -422,6 +427,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         cls._LAST_CONSUMED_AUX_COUNT = 0
         cls._LAST_CONSUME_STATUS = "not_attempted"
 
+        cls.reset_aux_loss()
         cls._TASK_ID_BANK = {}
         cls._CURRENT_TASK_PROTO = None
         cls._TASK_EXPERT_USAGE = {}
@@ -468,6 +474,10 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         cls._AUX_LOSS_COUNT = 0
         cls._AUX_COMPONENT_SUMS = {}
         cls._AUX_COMPONENT_COUNTS = {}
+        cls._AUX_COMPONENT_TENSORS = {}
+        cls._AUX_LOSS_SOURCES = set()
+        cls._USAGE_RECORDED = set()
+        cls._ID_CENTER_FOR_LOSS = None
         cls._LAST_AUX_COMPONENTS = "none"
         cls._LAST_AUX_ACCUMULATE_STATUS = "not_attempted"
         cls._LAST_AUX_ACCUMULATE_COUNT = 0
@@ -484,6 +494,8 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
 
     @classmethod
     def consume_aux_loss(cls):
+        if cls._DEFER_AUX_LOSS_CONSUMPTION:
+            return None
         if cls._AUX_LOSS_SUM is None or cls._AUX_LOSS_COUNT <= 0:
             cls._LAST_AUX_LOSS = None
             cls._LAST_CONSUMED_AUX_COUNT = 0
@@ -500,7 +512,11 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             count = max(1, cls._AUX_COMPONENT_COUNTS.get(name, 0))
             component_parts.append(f"{name}={cls._AUX_COMPONENT_SUMS[name] / float(count):.6f}x{count}")
         cls._LAST_AUX_COMPONENTS = ",".join(component_parts) if component_parts else "none"
-        loss = cls._AUX_LOSS_SUM / float(cls._AUX_LOSS_COUNT)
+        # Keep L_id + L_anchor; do not divide the single ID term by all layers.
+        loss = sum(
+            value / float(cls._AUX_COMPONENT_COUNTS[name])
+            for name, value in cls._AUX_COMPONENT_TENSORS.items()
+        )
         cls._LAST_AUX_LOSS = loss.detach().clone() if isinstance(loss, torch.Tensor) else loss
         cls._LAST_CONSUME_STATUS = (
             f"ok count={cls._AUX_LOSS_COUNT} "
@@ -511,6 +527,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         cls._AUX_LOSS_COUNT = 0
         cls._AUX_COMPONENT_SUMS = {}
         cls._AUX_COMPONENT_COUNTS = {}
+        cls._AUX_COMPONENT_TENSORS = {}
         return loss
 
     @classmethod
@@ -576,8 +593,12 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         return bank_path + ".expert_anchor.pt"
 
     @classmethod
-    def _accumulate_aux_loss(cls, loss_value: torch.Tensor, component: str = "unknown"):
-        if not torch.isfinite(loss_value).all():
+    def _accumulate_aux_loss(cls, loss_value: torch.Tensor, component: str = "unknown", source=None):
+        # Checkpoint recomputation must not append a second copy of this loss.
+        source_key = (component, source)
+        if source is not None and source_key in cls._AUX_LOSS_SOURCES:
+            return
+        if not torch.isfinite(loss_value.detach()).all():
             cls._LAST_AUX_ACCUMULATE_STATUS = f"skip_non_finite component={component}"
             warnings.warn("Ignore non-finite CLMoE auxiliary loss value.")
             return
@@ -586,6 +607,10 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         else:
             cls._AUX_LOSS_SUM = cls._AUX_LOSS_SUM + loss_value
         cls._AUX_LOSS_COUNT += 1
+        if source is not None:
+            cls._AUX_LOSS_SOURCES.add(source_key)
+        previous = cls._AUX_COMPONENT_TENSORS.get(component)
+        cls._AUX_COMPONENT_TENSORS[component] = loss_value if previous is None else previous + loss_value
         cls._LAST_AUX_ACCUMULATE_COUNT = cls._AUX_LOSS_COUNT
         value = float(loss_value.detach().float().mean().cpu())
         cls._AUX_COMPONENT_SUMS[component] = cls._AUX_COMPONENT_SUMS.get(component, 0.0) + value
@@ -890,6 +915,8 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             return
         if self.__class__._RUNTIME_TASK_NAME is None:
             return
+        if self.module_key in self.__class__._USAGE_RECORDED:
+            return
         usage = self.__class__._TASK_EXPERT_USAGE.setdefault(
             self.module_key,
             {
@@ -912,6 +939,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
                     minlength=self.specific_expert_pool_size,
                 ).float()
         usage["steps"] += 1.0
+        self.__class__._USAGE_RECORDED.add(self.module_key)
 
     def _get_task_saved_specific_router(self):
         task_name = self.__class__._EVAL_SELECTED_TASK_NAME or self.__class__._RUNTIME_TASK_NAME
@@ -1142,12 +1170,16 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
             self.__class__._LAST_ID_AUX_STATUS = "task_name_none"
             return None
 
-        self._update_task_prototype(z_id)
+        # Freeze the reference for this logical forward and its recomputation.
+        if self.__class__._ID_CENTER_FOR_LOSS is None:
+            self._update_task_prototype(z_id)
+            if self.__class__._CURRENT_TASK_PROTO is not None:
+                self.__class__._ID_CENTER_FOR_LOSS = self.__class__._CURRENT_TASK_PROTO.detach().clone()
         if self.__class__._CURRENT_TASK_PROTO is None:
             self.__class__._LAST_ID_AUX_STATUS = "prototype_none_after_update"
             return None
 
-        proto = self.__class__._CURRENT_TASK_PROTO.to(device=z_id.device, dtype=z_id.dtype)
+        proto = self.__class__._ID_CENTER_FOR_LOSS.to(device=z_id.device, dtype=z_id.dtype)
         intra = 1.0 - F.cosine_similarity(z_id, proto.unsqueeze(0), dim=-1).mean()
 
         hist = []
@@ -1553,6 +1585,11 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         base = F.linear(x, transpose(self.weight, self.fan_in_fan_out), bias=self.bias)
         if self.disable_adapters or not self._has_active_adapter() or self.r.get(self.active_adapter, 0) <= 0:
             return base.to(previous_dtype)
+        if self.training and not torch.is_grad_enabled():
+            raise RuntimeError(
+                "SSAG-MoE training requires non-reentrant gradient checkpointing "
+                "(use_reentrant=False), or gradient checkpointing disabled."
+            )
         if not self.training and float(self.__class__._MOE_EVAL_SCALE) == 0.0:
             return base.to(previous_dtype)
 
@@ -1584,7 +1621,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         x_processed = x
 
         z_id = self.__class__._FORWARD_ID_VECTOR
-        if z_id is None:
+        if z_id is None or (self.training and self.is_id_head):
             if self.is_id_head:
                 self.__class__._ID_HEAD_FORWARD_COUNT += 1
                 z_id = self._compute_id_vector(x_processed, modality_mask)
@@ -1602,7 +1639,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
                 aux_loss = self._compute_id_aux_loss(z_id)
                 self.__class__._ID_AUX_ATTEMPT_COUNT += 1
                 if aux_loss is not None:
-                    self.__class__._accumulate_aux_loss(aux_loss, component="id")
+                    self.__class__._accumulate_aux_loss(aux_loss, component="id", source=self.module_key)
             else:
                 pooled = self._masked_mean_pool(x_processed, modality_mask)
                 if pooled.shape[-1] >= self.id_vector_dim:
@@ -1640,7 +1677,7 @@ class CLMoEMOELoraLinear(nn.Linear, CLMoEMOELoraLayer):
         delta, router, expert_outputs = self._compute_moe(x_conditioned, z_for_layer)
         anchor_loss = self._compute_current_anchor_loss()
         if anchor_loss is not None:
-            self.__class__._accumulate_aux_loss(anchor_loss, component="anchor")
+            self.__class__._accumulate_aux_loss(anchor_loss, component="anchor", source=self.module_key)
         if modality_mask is not None:
             valid = modality_mask >= 0
             if x_conditioned.dim() == 3:
