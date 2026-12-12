@@ -30,6 +30,57 @@ def _is_clmoe_extra_state_key(key: str) -> bool:
     return any(keyword in key for keyword in CLMOE_EXTRA_STATE_KEYWORDS)
 
 
+def _clmoe_load_key(key, adapter_name):
+    """Accept full MoE names and recover names written by the old saver."""
+    suffixes = {
+        "lora_A": "_moe",
+        "lora_B": "_moe",
+        "lora_router": "_moe",
+        "lora_specific_router": "_specific",
+        "lora_group_router": "_group",
+    }
+    legacy = {name + suffix: (name, suffix) for name, suffix in suffixes.items()}
+    parts = key.split(".")
+    for i, part in enumerate(parts):
+        if part in legacy:
+            name, suffix = legacy[part]
+            tail = parts[i + 1:]
+            if tail and tail[0] == adapter_name:
+                tail = tail[1:]
+            return ".".join(parts[:i] + [name, adapter_name + suffix] + tail)
+        if part in suffixes and i + 1 < len(parts):
+            suffix = suffixes[part]
+            if parts[i + 1].endswith(suffix):
+                parts[i + 1] = adapter_name + suffix
+                return ".".join(parts)
+    return key
+
+
+def _validate_clmoe_state(model, state_dict, adapter_name):
+    """Do not silently continue with missing experts, routers, or ID weights."""
+    live = model.state_dict(keep_vars=True)
+    unexpected = [key for key in state_dict if "lora_" in key and key not in live]
+    if unexpected:
+        raise ValueError(f"Unrecognized SSAG-MoE checkpoint keys: {unexpected[:8]}")
+    covered = {id(live[key]) for key in state_dict if key in live}
+    missing = []
+    for key, value in live.items():
+        active_expert_or_router = any(
+            f"{name}.{adapter_name}{suffix}." in key
+            for name, suffix in (
+                ("lora_A", "_moe"), ("lora_B", "_moe"),
+                ("lora_router", "_moe"), ("lora_specific_router", "_specific"),
+            )
+        )
+        essential_id = any(name in key for name in (
+            "lora_id_mlp", "lora_id_norm", "lora_specific_expert_keys",
+        ))
+        if (active_expert_or_router or essential_id) and id(value) not in covered:
+            missing.append(key)
+    if missing:
+        raise ValueError(f"Incomplete SSAG-MoE checkpoint; missing weights: {missing[:8]}")
+
+
 def get_peft_model_state_dict(model, state_dict=None, adapter_name="default"):
     """
     Get the state dict of the Peft model.
@@ -93,7 +144,8 @@ def get_peft_model_state_dict(model, state_dict=None, adapter_name="default"):
             if any(f"{module_name}.modules_to_save.{adapter_name}" in key for module_name in model.modules_to_save):
                 to_return[key.replace("modules_to_save.", "")] = value
 
-    to_return = {k.replace(f".{adapter_name}", ""): v for k, v in to_return.items()}
+    if config.peft_type != PeftType.MOE_LORA_CLMoE:
+        to_return = {k.replace(f".{adapter_name}", ""): v for k, v in to_return.items()}
     return to_return
 
 
@@ -122,7 +174,12 @@ def set_peft_model_state_dict(model, peft_model_state_dict, adapter_name="defaul
         peft_model_state_dict = {}
         parameter_prefix = "ia3_" if config.peft_type == PeftType.IA3 else "lora_"
         for k, v in state_dict.items():
-            if _is_clmoe_extra_state_key(k):
+            if config.peft_type == PeftType.MOE_LORA_CLMoE:
+                key = _clmoe_load_key(k, adapter_name)
+                if key in peft_model_state_dict:
+                    raise ValueError(f"Duplicate SSAG-MoE checkpoint key: {key}")
+                peft_model_state_dict[key] = v
+            elif _is_clmoe_extra_state_key(k):
                 peft_model_state_dict[k] = v
             elif parameter_prefix in k:
                 suffix = k.split(parameter_prefix)[1]
@@ -143,6 +200,8 @@ def set_peft_model_state_dict(model, peft_model_state_dict, adapter_name="defaul
     else:
         raise NotImplementedError
 
+    if config.peft_type == PeftType.MOE_LORA_CLMoE:
+        _validate_clmoe_state(model, peft_model_state_dict, adapter_name)
     load_result = model.load_state_dict(peft_model_state_dict, strict=False)
     if isinstance(config, PromptLearningConfig):
         model.prompt_encoder[adapter_name].embedding.load_state_dict(
